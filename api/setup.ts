@@ -1,8 +1,28 @@
 import type { IncomingMessage, ServerResponse } from 'http';
+import { safeCompareSecret } from '../src/notify/telegram';
 import { runRemoteSetup } from '../src/notify/webhook';
+
+function isAuthorized(req: IncomingMessage): boolean {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return false;
+
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (safeCompareSecret(token, secret)) return true;
+  }
+
+  return false;
+}
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+  if (!isAuthorized(req)) {
+    res.statusCode = 401;
+    res.end(JSON.stringify({ ok: false, step: 'auth_check', error: 'UNAUTHORIZED' }));
+    return;
+  }
 
   if (req.method !== 'GET') {
     res.statusCode = 405;
