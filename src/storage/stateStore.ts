@@ -8,6 +8,7 @@ export interface StateStore {
   releaseLock(key: string, token: string): Promise<void>;
   getJob(id: string): Promise<StoredJobRecord | null>;
   saveJob(record: StoredJobRecord): Promise<void>;
+  listJobs?(): Promise<StoredJobRecord[]>;
   getMeta(key: string): Promise<string | null>;
   setMeta(key: string, value: string): Promise<void>;
   close?(): Promise<void>;
@@ -48,6 +49,10 @@ export class MemoryStore implements StateStore {
     this.jobs.set(record.id, record);
   }
 
+  async listJobs(): Promise<StoredJobRecord[]> {
+    return Array.from(this.jobs.values());
+  }
+
   async getMeta(key: string): Promise<string | null> {
     return this.meta.get(key) ?? null;
   }
@@ -64,29 +69,65 @@ export class UpstashRedisStore implements StateStore {
   readonly backend = 'upstash-redis' as const;
   private readonly baseUrl: string;
   private readonly token: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
 
-  constructor(baseUrl: string, token: string) {
+  constructor(
+    baseUrl: string,
+    token: string,
+    options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}
+  ) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.token = token;
+    this.timeoutMs = options.timeoutMs ?? 8000;
+    this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
   private async command<T = unknown>(args: Array<string | number>): Promise<T> {
-    const res = await fetch(this.baseUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(args),
-    });
-    if (!res.ok) {
-      throw new Error(`Upstash Redis HTTP ${res.status}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await this.fetchImpl(this.baseUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(args),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Upstash Redis HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { result: T; error?: string };
+      if (data.error) {
+        throw new Error(`Upstash Redis error: ${data.error}`);
+      }
+      return data.result;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error(`Upstash Redis timeout after ${this.timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    const data = (await res.json()) as { result: T; error?: string };
-    if (data.error) {
-      throw new Error(`Upstash Redis error: ${data.error}`);
+  }
+
+  private parseJobRecord(raw: unknown): StoredJobRecord | null {
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as StoredJobRecord) : null;
+      } catch {
+        return null;
+      }
     }
-    return data.result;
+    if (typeof raw === 'object') {
+      return raw as StoredJobRecord;
+    }
+    return null;
   }
 
   async acquireLock(key: string, ttlSeconds: number): Promise<string | null> {
@@ -103,13 +144,8 @@ export class UpstashRedisStore implements StateStore {
   }
 
   async getJob(id: string): Promise<StoredJobRecord | null> {
-    const raw = await this.command<string | null>(['GET', `td:job:${id}`]);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw) as StoredJobRecord;
-    } catch {
-      return null;
-    }
+    const raw = await this.command<unknown>(['GET', `td:job:${id}`]);
+    return this.parseJobRecord(raw);
   }
 
   async saveJob(record: StoredJobRecord): Promise<void> {
@@ -117,8 +153,50 @@ export class UpstashRedisStore implements StateStore {
     await this.command(['SET', `td:job:${record.id}`, JSON.stringify(record), 'EX', 180 * 86400]);
   }
 
+  async listJobs(): Promise<StoredJobRecord[]> {
+    const keys: string[] = [];
+    let cursor = '0';
+    let iterations = 0;
+    const MAX_SCAN_ITERATIONS = 20;
+
+    do {
+      const scanRes = await this.command<[string | number, string[]]>(
+        ['SCAN', cursor, 'MATCH', 'td:job:*', 'COUNT', 100]
+      );
+      if (!Array.isArray(scanRes) || scanRes.length < 2) break;
+      cursor = String(scanRes[0]);
+      if (Array.isArray(scanRes[1])) {
+        for (const k of scanRes[1]) {
+          if (typeof k === 'string') keys.push(k);
+        }
+      }
+      iterations += 1;
+    } while (cursor !== '0' && iterations < MAX_SCAN_ITERATIONS);
+
+    if (keys.length === 0) return [];
+
+    const records: StoredJobRecord[] = [];
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunkKeys = keys.slice(i, i + CHUNK_SIZE);
+      const values = await this.command<unknown[]>(['MGET', ...chunkKeys]);
+      if (Array.isArray(values)) {
+        for (const v of values) {
+          const rec = this.parseJobRecord(v);
+          if (rec && rec.id) {
+            records.push(rec);
+          }
+        }
+      }
+    }
+    return records;
+  }
+
   async getMeta(key: string): Promise<string | null> {
-    return this.command<string | null>(['GET', `td:meta:${key}`]);
+    const raw = await this.command<unknown>(['GET', `td:meta:${key}`]);
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'string') return raw;
+    return JSON.stringify(raw);
   }
 
   async setMeta(key: string, value: string): Promise<void> {
@@ -204,6 +282,14 @@ export class PostgresStore implements StateStore {
       `,
       [record.id, record.sourceId, JSON.stringify(record)]
     );
+  }
+
+  async listJobs(): Promise<StoredJobRecord[]> {
+    await this.ensureTables();
+    const res = await this.pool.query(`SELECT payload FROM tuyendung_jobs ORDER BY updated_at DESC LIMIT 200`);
+    return res.rows
+      .map((r) => r.payload as StoredJobRecord | undefined)
+      .filter((p): p is StoredJobRecord => Boolean(p && p.id));
   }
 
   async getMeta(key: string): Promise<string | null> {

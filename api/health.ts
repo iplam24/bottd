@@ -10,6 +10,8 @@ export default function handler(_req: IncomingMessage, res: ServerResponse): voi
     process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID
   );
   const cronSecretConfigured = Boolean(process.env.CRON_SECRET);
+  const rawSha = (process.env.VERCEL_GIT_COMMIT_SHA ?? '').trim();
+  const version = rawSha ? rawSha.slice(0, 7) : 'dev';
 
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -17,6 +19,7 @@ export default function handler(_req: IncomingMessage, res: ServerResponse): voi
     JSON.stringify({
       ok: true,
       service: 'tuyendung-it-namdinh-ninhbinh-bot',
+      version,
       sourcesCount: SOURCES.length,
       storageConfigured,
       telegramConfigured,

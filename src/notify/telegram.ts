@@ -143,13 +143,38 @@ function reliabilityBadge(rel: SourceReliability): string {
   }
 }
 
-export function formatTelegramMessages(events: JobChangeEvent[], maxLength = 3900): string[] {
-  // Tuyệt đối chỉ gửi tin có link trực tiếp bài gốc hợp lệ
-  const validEvents = events.filter((e) => isValidDirectArticleUrl(e.job.url));
-  if (validEvents.length === 0) return [];
+export interface TelegramDeliveryBatch {
+  text: string;
+  events: JobChangeEvent[];
+}
+
+export interface TelegramBatchBuildResult {
+  batches: TelegramDeliveryBatch[];
+  deliverableEvents: JobChangeEvent[];
+  filteredOutEvents: JobChangeEvent[];
+}
+
+export function buildTelegramDeliveryBatches(
+  events: JobChangeEvent[],
+  maxLength = 3900
+): TelegramBatchBuildResult {
+  const deliverableEvents: JobChangeEvent[] = [];
+  const filteredOutEvents: JobChangeEvent[] = [];
+
+  for (const ev of events) {
+    if (isValidDirectArticleUrl(ev.job.url)) {
+      deliverableEvents.push(ev);
+    } else {
+      filteredOutEvents.push(ev);
+    }
+  }
+
+  if (deliverableEvents.length === 0) {
+    return { batches: [], deliverableEvents, filteredOutEvents };
+  }
 
   // Sắp xếp ưu tiên: Bệnh viện / Viên chức (priority 1) lên đầu, sau đó theo score giảm dần
-  const sorted = [...validEvents].sort((a, b) => {
+  const sorted = [...deliverableEvents].sort((a, b) => {
     if (a.job.priority !== b.job.priority) return a.job.priority - b.job.priority;
     return b.job.score - a.job.score;
   });
@@ -162,7 +187,7 @@ export function formatTelegramMessages(events: JobChangeEvent[], maxLength = 390
     `🆕 Mới: <b>${newCount}</b> | 🔄 Cập nhật: <b>${updCount}</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n`;
 
-  const blocks = sorted.map((ev, idx) => {
+  const rendered = sorted.map((ev, idx) => {
     const j = ev.job;
     const tag = ev.type === 'new' ? '🆕 <b>[MỚI]</b>' : '🔄 <b>[CẬP NHẬT]</b>';
     const lines: string[] = [
@@ -193,31 +218,111 @@ export function formatTelegramMessages(events: JobChangeEvent[], maxLength = 390
         .join(' | ');
       lines.push(`   • Tệp đính kèm: ${pdfLinks}`);
     }
-    return lines.join('\n');
+    return { ev, block: lines.join('\n') };
   });
 
-  const chunks: string[] = [];
-  let current = header;
+  const batches: TelegramDeliveryBatch[] = [];
+  let currentText = header;
+  let currentEvents: JobChangeEvent[] = [];
 
-  for (const block of blocks) {
-    const candidate = `${current}\n${block}\n`;
-    if (candidate.length > maxLength && current.length > header.length) {
-      chunks.push(current.trim());
-      current = `<b>📢 TUYỂN DỤNG IT (tiếp theo)</b>\n━━━━━━━━━━━━━━━━━━━━\n\n${block}\n`;
+  for (const item of rendered) {
+    const candidate = `${currentText}\n${item.block}\n`;
+    if (candidate.length > maxLength && currentEvents.length > 0) {
+      batches.push({ text: currentText.trim(), events: currentEvents });
+      currentText = `<b>📢 TUYỂN DỤNG IT (tiếp theo)</b>\n━━━━━━━━━━━━━━━━━━━━\n\n${item.block}\n`;
+      currentEvents = [item.ev];
     } else {
-      current = candidate;
+      currentText = candidate;
+      currentEvents.push(item.ev);
     }
   }
-  if (current.trim().length > 0) {
-    chunks.push(current.trim());
+  if (currentEvents.length > 0 && currentText.trim().length > 0) {
+    batches.push({ text: currentText.trim(), events: currentEvents });
   }
 
-  return chunks;
+  return { batches, deliverableEvents: sorted, filteredOutEvents };
+}
+
+export function formatTelegramMessages(events: JobChangeEvent[], maxLength = 3900): string[] {
+  return buildTelegramDeliveryBatches(events, maxLength).batches.map((b) => b.text);
+}
+
+export async function sendTelegramDeliveryBatches(
+  batches: TelegramDeliveryBatch[],
+  config: {
+    botToken?: string;
+    chatId?: string;
+    dryRun: boolean;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<{
+  sent: boolean;
+  chunks: number;
+  deliveredEvents: JobChangeEvent[];
+  failedEvents: JobChangeEvent[];
+  error?: string;
+}> {
+  if (batches.length === 0) {
+    return { sent: false, chunks: 0, deliveredEvents: [], failedEvents: [] };
+  }
+  if (config.dryRun) {
+    return {
+      sent: false,
+      chunks: batches.length,
+      deliveredEvents: [],
+      failedEvents: [],
+    };
+  }
+  const allEvents = batches.flatMap((b) => b.events);
+  if (!config.botToken || !config.chatId) {
+    return {
+      sent: false,
+      chunks: 0,
+      deliveredEvents: [],
+      failedEvents: allEvents,
+      error: 'Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID',
+    };
+  }
+
+  const timeoutMs = config.timeoutMs ?? 8000;
+  const fetchImpl = config.fetchImpl ?? fetch;
+  const deliveredEvents: JobChangeEvent[] = [];
+  const failedEvents: JobChangeEvent[] = [];
+  let sentChunks = 0;
+  const errors: string[] = [];
+
+  for (const batch of batches) {
+    const res = await sendTelegramText(config.botToken, config.chatId, batch.text, timeoutMs, fetchImpl);
+    if (res.ok) {
+      sentChunks += 1;
+      deliveredEvents.push(...batch.events);
+    } else {
+      failedEvents.push(...batch.events);
+      if (res.errorCode) {
+        errors.push(res.errorCode);
+      }
+    }
+  }
+
+  return {
+    sent: sentChunks > 0 && failedEvents.length === 0,
+    chunks: sentChunks,
+    deliveredEvents,
+    failedEvents,
+    error: errors.length > 0 ? errors.join(', ') : undefined,
+  };
 }
 
 export async function sendTelegramMessages(
   messages: string[],
-  config: { botToken?: string; chatId?: string; dryRun: boolean; timeoutMs?: number }
+  config: {
+    botToken?: string;
+    chatId?: string;
+    dryRun: boolean;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  }
 ): Promise<{ sent: boolean; chunks: number; error?: string }> {
   if (messages.length === 0) {
     return { sent: false, chunks: 0 };
@@ -233,42 +338,21 @@ export async function sendTelegramMessages(
     };
   }
 
-  const endpoint = `https://api.telegram.org/bot${config.botToken}/sendMessage`;
   const timeoutMs = config.timeoutMs ?? 8000;
+  const fetchImpl = config.fetchImpl ?? fetch;
+  let sentChunks = 0;
 
   for (const text of messages) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: config.chatId,
-          text,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        const body = await res.text();
-        return {
-          sent: false,
-          chunks: 0,
-          error: `Telegram API HTTP ${res.status}: ${body.slice(0, 200)}`,
-        };
-      }
-    } catch (err) {
+    const res = await sendTelegramText(config.botToken, config.chatId, text, timeoutMs, fetchImpl);
+    if (!res.ok) {
       return {
         sent: false,
-        chunks: 0,
-        error: err instanceof Error ? err.message : String(err),
+        chunks: sentChunks,
+        error: `Telegram API ${res.errorCode ?? 'ERROR'}`,
       };
-    } finally {
-      clearTimeout(timer);
     }
+    sentChunks += 1;
   }
 
-  return { sent: true, chunks: messages.length };
+  return { sent: true, chunks: sentChunks };
 }

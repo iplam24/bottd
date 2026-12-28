@@ -1,6 +1,9 @@
 import { evaluateItJob } from '../filter/itFilter';
-import { formatTelegramMessages, sendTelegramMessages } from '../notify/telegram';
-import { getConfiguredSources } from '../sources/registry';
+import {
+  buildTelegramDeliveryBatches,
+  sendTelegramDeliveryBatches,
+} from '../notify/telegram';
+import { getConfiguredSources, SOURCES } from '../sources/registry';
 import {
   enrichCandidateDetail,
   parseHtmlList,
@@ -36,6 +39,9 @@ export interface RunOptions {
   lockTtlSeconds?: number;
   sources?: SourceConfig[];
   store?: StateStore;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
 }
 
 export function getVietnamDateKey(date: Date = new Date()): string {
@@ -119,18 +125,66 @@ export async function getTodayJobs(
   nowDate: Date = new Date()
 ): Promise<{ dateKey: string; jobs: TodayJobEntry[] }> {
   const dateKey = getVietnamDateKey(nowDate);
-  const raw = await store.getMeta(`today_jobs:${dateKey}`);
-  if (!raw) return { dateKey, jobs: [] };
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return { dateKey, jobs: [] };
-    return {
-      dateKey,
-      jobs: (parsed as TodayJobEntry[]).filter((j) => j && typeof j.url === 'string' && isValidDirectArticleUrl(j.url)),
-    };
-  } catch {
-    return { dateKey, jobs: [] };
+  const metaKey = `today_jobs:${dateKey}`;
+  const byId = new Map<string, TodayJobEntry>();
+
+  const raw = await store.getMeta(metaKey);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed as TodayJobEntry[]) {
+          if (item && item.id && typeof item.url === 'string' && isValidDirectArticleUrl(item.url)) {
+            byId.set(item.id, item);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted meta
+    }
   }
+
+  // Phục hồi các tin hợp lệ đã bị ghi nhầm vào td:job:* trong hôm nay (giờ VN) nhưng chưa có trong today_jobs
+  let recoveredCount = 0;
+  if (store.listJobs) {
+    try {
+      const storedJobs = await store.listJobs();
+      const sourceNameById = new Map(SOURCES.map((s) => [s.id, s.name]));
+      for (const rec of storedJobs) {
+        if (!rec || !rec.id || byId.has(rec.id)) continue;
+        if (!rec.canonicalUrl || !isValidDirectArticleUrl(rec.canonicalUrl)) continue;
+        const firstDay = rec.firstSeenAt ? getVietnamDateKey(new Date(rec.firstSeenAt)) : '';
+        const lastDay = rec.lastSeenAt ? getVietnamDateKey(new Date(rec.lastSeenAt)) : '';
+        if (firstDay !== dateKey && lastDay !== dateKey) continue;
+
+        byId.set(rec.id, {
+          id: rec.id,
+          type: firstDay === dateKey ? 'new' : 'updated',
+          title: rec.title,
+          url: rec.canonicalUrl,
+          sourceName: rec.sourceName || sourceNameById.get(rec.sourceId) || rec.sourceId,
+          location: rec.location || 'Nam Định (cũ) / Ninh Bình',
+          deadline: rec.deadline,
+          salary: rec.salary,
+          seenAt: rec.lastSeenAt || rec.firstSeenAt || nowDate.toISOString(),
+        });
+        recoveredCount += 1;
+      }
+    } catch {
+      // Không làm hỏng /today nếu listJobs gặp lỗi
+    }
+  }
+
+  const jobs = Array.from(byId.values());
+  if (recoveredCount > 0) {
+    try {
+      await store.setMeta(metaKey, JSON.stringify(jobs));
+    } catch {
+      // ignore persist error on recovery
+    }
+  }
+
+  return { dateKey, jobs };
 }
 
 function isTooOld(publishedAt: string | undefined, maxAgeDays: number, nowMs: number): boolean {
@@ -301,9 +355,11 @@ async function scanSingleSource(
 }
 
 export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummary> {
-  const startedAtDate = new Date();
-  const startMs = startedAtDate.getTime();
-  const env = process.env;
+  const nowFn = options.now ?? (() => new Date());
+  const startedAtDate = nowFn();
+  const startMs = Date.now();
+  const env = options.env ?? process.env;
+  const trigger = options.trigger ?? 'cron';
 
   const dryRun = options.dryRun ?? env.DRY_RUN === 'true';
   const timeBudgetMs = options.timeBudgetMs ?? Number(env.RUN_TIME_BUDGET_MS || 52000);
@@ -312,7 +368,8 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
     options.sourcesPerBatch ?? (env.SOURCES_PER_BATCH !== undefined ? Number(env.SOURCES_PER_BATCH) : 0);
   const maxDetailPerSource = options.maxDetailPerSource ?? Number(env.MAX_DETAIL_PER_SOURCE || 4);
   const maxJobAgeDays = options.maxJobAgeDays ?? Number(env.MAX_JOB_AGE_DAYS || 45);
-  const bootstrapSilent = options.bootstrapSilent ?? env.BOOTSTRAP_SILENT !== 'false';
+  const bootstrapSilent =
+    options.bootstrapSilent ?? (trigger === 'scan' ? false : env.BOOTSTRAP_SILENT !== 'false');
   const lockTtlSeconds = options.lockTtlSeconds ?? Number(env.LOCK_TTL_SECONDS || 120);
   const allSources = options.sources ?? getConfiguredSources(env);
 
@@ -321,7 +378,7 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
   const lockToken = await store.acquireLock(lockKey, lockTtlSeconds);
 
   if (!lockToken) {
-    const finishedAt = new Date().toISOString();
+    const finishedAt = nowFn().toISOString();
     return {
       startedAt: startedAtDate.toISOString(),
       finishedAt,
@@ -337,6 +394,9 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
       sourcesFailed: 0,
       newJobs: 0,
       updatedJobs: 0,
+      deliveredJobs: 0,
+      filteredOutJobs: 0,
+      failedDeliveryJobs: 0,
       telegramSent: false,
       telegramChunks: 0,
       sourceResults: [],
@@ -424,19 +484,37 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
       }
     }
 
-    // Chống trùng & phát hiện thay đổi quan trọng
+    // Chống trùng & phát hiện thay đổi quan trọng (KHÔNG đánh dấu seen trước khi gửi Telegram thành công)
     const events: JobChangeEvent[] = [];
-    const nowIso = new Date().toISOString();
+    const previousById = new Map<string, StoredJobRecord | null>();
+    const nowIso = nowFn().toISOString();
 
     for (const job of collectedJobs.values()) {
       const previous = await store.getJob(job.id);
+      previousById.set(job.id, previous);
       const change = detectJobChange(previous, job);
       if (change) {
         events.push(change);
       }
-      const record: StoredJobRecord = {
+    }
+
+    // Cập nhật con trỏ lô cho lần chạy tiếp theo
+    if (!dryRun) {
+      await store.setMeta('batch_cursor', String((batchIndex + 1) % totalBatches));
+    }
+
+    const { batches, deliverableEvents, filteredOutEvents } = buildTelegramDeliveryBatches(events);
+    const filteredOutJobs = filteredOutEvents.length;
+
+    // Chống spam tin cũ trong lần khởi tạo đầu tiên CHỈ áp dụng cho cron tự động, KHÔNG áp dụng cho /scan
+    const suppressTelegramForBootstrap = !isBootstrapped && bootstrapSilent && trigger !== 'scan';
+
+    const buildRecord = (job: AnalyzedJob): StoredJobRecord => {
+      const previous = previousById.get(job.id) ?? null;
+      return {
         id: job.id,
         sourceId: job.sourceId,
+        sourceName: job.sourceName,
         title: job.title,
         canonicalUrl: job.canonicalUrl,
         applyUrl: job.applyUrl,
@@ -448,43 +526,67 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
         firstSeenAt: previous?.firstSeenAt ?? nowIso,
         lastSeenAt: nowIso,
       };
-      await store.saveJob(record);
+    };
+
+    const finishedAtDate = nowFn();
+
+    // Lưu lịch sử hôm nay theo giờ VN bền vững kể cả khi gửi Telegram lỗi
+    if (!dryRun && deliverableEvents.length > 0) {
+      await recordTodayJobs(store, deliverableEvents, finishedAtDate);
     }
 
-    // Cập nhật con trỏ lô cho lần chạy tiếp theo
-    await store.setMeta('batch_cursor', String((batchIndex + 1) % totalBatches));
+    let telegramSent = false;
+    let telegramChunks = 0;
+    let telegramError: string | undefined;
+    let deliveredEvents: JobChangeEvent[] = [];
+    let failedEvents: JobChangeEvent[] = [];
 
-    // Chống spam tin cũ trong lần khởi tạo đầu tiên
-    let suppressTelegramForBootstrap = false;
-    if (!isBootstrapped) {
+    if (dryRun) {
+      telegramChunks = batches.length;
+    } else if (suppressTelegramForBootstrap) {
+      for (const ev of deliverableEvents) {
+        await store.saveJob(buildRecord(ev.job));
+      }
       await store.setMeta('bootstrapped', '1');
-      if (bootstrapSilent) {
-        suppressTelegramForBootstrap = true;
+    } else {
+      const tg = await sendTelegramDeliveryBatches(batches, {
+        botToken: env.TELEGRAM_BOT_TOKEN,
+        chatId: env.TELEGRAM_CHAT_ID,
+        dryRun: false,
+        timeoutMs: fetchTimeoutMs,
+        fetchImpl: options.fetchImpl,
+      });
+      telegramSent = tg.sent;
+      telegramChunks = tg.chunks;
+      telegramError = tg.error;
+      deliveredEvents = tg.deliveredEvents;
+      failedEvents = tg.failedEvents;
+
+      // Chỉ đánh dấu đã gửi (saveJob) cho các tin đã gửi Telegram thành công
+      for (const ev of deliveredEvents) {
+        await store.saveJob(buildRecord(ev.job));
+      }
+
+      if (!isBootstrapped && failedEvents.length === 0) {
+        await store.setMeta('bootstrapped', '1');
       }
     }
-
-    const messages = suppressTelegramForBootstrap ? [] : formatTelegramMessages(events);
-    const tg = await sendTelegramMessages(messages, {
-      botToken: env.TELEGRAM_BOT_TOKEN,
-      chatId: env.TELEGRAM_CHAT_ID,
-      dryRun,
-      timeoutMs: fetchTimeoutMs,
-    });
 
     const succeeded = sourceResults.filter((r) => r.ok).length;
     const failed = sourceResults.length - succeeded;
-    const finishedAtDate = new Date();
     const finishedAt = finishedAtDate.toISOString();
     const durationMs = Date.now() - startMs;
-    const newJobsCount = events.filter((e) => e.type === 'new').length;
-    const updatedJobsCount = events.filter((e) => e.type === 'updated').length;
+
+    // Chỉ đếm tin thực tế đã gửi kèm link (hoặc deliverable trong dryRun)
+    const countedEvents = dryRun ? deliverableEvents : deliveredEvents;
+    const newJobsCount = countedEvents.filter((e) => e.type === 'new').length;
+    const updatedJobsCount = countedEvents.filter((e) => e.type === 'updated').length;
+    const deliveredJobsCount = deliveredEvents.length;
+    const failedDeliveryJobsCount = failedEvents.length;
 
     if (!dryRun) {
-      if (!suppressTelegramForBootstrap && events.length > 0) {
-        await recordTodayJobs(store, events, finishedAtDate);
-      }
       const lastStatus: LastRunStatus = {
-        trigger: options.trigger ?? 'cron',
+        trigger,
         startedAt: startedAtDate.toISOString(),
         finishedAt,
         durationMs,
@@ -494,7 +596,11 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
         sourcesFailed: failed,
         newJobs: newJobsCount,
         updatedJobs: updatedJobsCount,
-        telegramSent: tg.sent,
+        deliveredJobs: deliveredJobsCount,
+        filteredOutJobs,
+        failedDeliveryJobs: failedDeliveryJobsCount,
+        telegramSent,
+        telegramError,
       };
       await store.setMeta('last_run_status', JSON.stringify(lastStatus));
     }
@@ -504,7 +610,7 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
       finishedAt,
       durationMs,
       dryRun,
-      bootstrapped: !isBootstrapped && bootstrapSilent,
+      bootstrapped: suppressTelegramForBootstrap,
       lockAcquired: true,
       storageBackend: store.backend,
       batchIndex,
@@ -514,10 +620,14 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
       sourcesFailed: failed,
       newJobs: newJobsCount,
       updatedJobs: updatedJobsCount,
-      telegramSent: tg.sent,
-      telegramChunks: tg.chunks,
+      deliveredJobs: deliveredJobsCount,
+      filteredOutJobs,
+      failedDeliveryJobs: failedDeliveryJobsCount,
+      telegramSent,
+      telegramChunks,
+      telegramError,
       sourceResults,
-      events,
+      events: countedEvents,
     };
   } finally {
     await store.releaseLock(lockKey, lockToken);

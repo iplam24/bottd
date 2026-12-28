@@ -77,6 +77,7 @@ export interface AnalyzedJob {
 export interface StoredJobRecord {
   id: string;
   sourceId: string;
+  sourceName?: string;
   title: string;
   canonicalUrl: string;
   applyUrl?: string;
@@ -123,8 +124,12 @@ export interface RunSummary {
   sourcesFailed: number;
   newJobs: number;
   updatedJobs: number;
+  deliveredJobs: number;
+  filteredOutJobs: number;
+  failedDeliveryJobs: number;
   telegramSent: boolean;
   telegramChunks: number;
+  telegramError?: string;
   sourceResults: SourceRunResult[];
   events: JobChangeEvent[];
 }
@@ -152,5 +157,9 @@ export interface LastRunStatus {
   sourcesFailed: number;
   newJobs: number;
   updatedJobs: number;
+  deliveredJobs?: number;
+  filteredOutJobs?: number;
+  failedDeliveryJobs?: number;
   telegramSent: boolean;
+  telegramError?: string;
 }

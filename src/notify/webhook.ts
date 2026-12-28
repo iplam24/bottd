@@ -122,15 +122,22 @@ function formatStatusMessage(rawStatus: string | null, backend: string): string 
     const st = JSON.parse(rawStatus) as LastRunStatus;
     const triggerLabel =
       st.trigger === 'scan' ? 'Thủ công (/scan)' : st.trigger === 'cron' ? 'Tự động (Cron)' : 'Khác';
-    return [
+    const lines = [
       '<b>📊 TRẠNG THÁI LẦN QUÉT GẦN NHẤT</b>',
       `• Kiểu chạy: ${triggerLabel}`,
       `• Kết thúc: <b>${escapeHtml(formatVietnamDateTime(st.finishedAt))}</b> (VN)`,
       `• Thời gian: ${(st.durationMs / 1000).toFixed(1)}s`,
       `• Nguồn: <b>${st.sourcesSucceeded}/${st.sourcesAttempted}</b> thành công (lỗi: ${st.sourcesFailed})`,
-      `• Kết quả: 🆕 Mới: <b>${st.newJobs}</b> | 🔄 Cập nhật: <b>${st.updatedJobs}</b>`,
-      `• Lưu trữ: <code>${escapeHtml(st.storageBackend)}</code>`,
-    ].join('\n');
+      `• Đã gửi: 🆕 Mới: <b>${st.newJobs}</b> | 🔄 Cập nhật: <b>${st.updatedJobs}</b>`,
+    ];
+    if (st.failedDeliveryJobs && st.failedDeliveryJobs > 0) {
+      lines.push(`• ⚠️ Gửi Telegram lỗi: <b>${st.failedDeliveryJobs}</b> tin${st.telegramError ? ` (${escapeHtml(st.telegramError)})` : ''}`);
+    }
+    if (st.filteredOutJobs && st.filteredOutJobs > 0) {
+      lines.push(`• Link bị lọc (không phải bài gốc): <b>${st.filteredOutJobs}</b>`);
+    }
+    lines.push(`• Lưu trữ: <code>${escapeHtml(st.storageBackend)}</code>`);
+    return lines.join('\n');
   } catch {
     return '<b>📊 TRẠNG THÁI BOT</b>\nKhông đọc được dữ liệu trạng thái gần nhất.';
   }
@@ -243,9 +250,13 @@ export async function handleTelegramUpdate(
         const summary = await runCrawlFn({
           dryRun: false,
           trigger: 'scan',
+          bootstrapSilent: false,
           sourcesPerBatch: 0,
           timeBudgetMs: Number(env.SCAN_TIME_BUDGET_MS || 42000),
           store,
+          env,
+          fetchImpl,
+          now,
         });
 
         if (!summary.lockAcquired) {
@@ -253,17 +264,36 @@ export async function handleTelegramUpdate(
           return { handled: true, command, reason: 'crawl_locked' };
         }
 
-        const totalFound = summary.newJobs + summary.updatedJobs;
-        const summaryMsg = [
+        const deliveredCount = summary.deliveredJobs;
+        const failedDeliveryCount = summary.failedDeliveryJobs;
+        const filteredOutCount = summary.filteredOutJobs;
+
+        const summaryLines = [
           '<b>✅ HOÀN TẤT QUÉT TUYỂN DỤNG IT</b>',
           `• Nguồn: <b>${summary.sourcesSucceeded}/${summary.sourcesAttempted}</b> thành công (lỗi: ${summary.sourcesFailed})`,
-          `• Tin mới: <b>${summary.newJobs}</b> | Cập nhật: <b>${summary.updatedJobs}</b>`,
-          totalFound === 0
-            ? '• Chưa phát hiện tin tuyển dụng IT mới hoặc thay đổi nào.'
-            : '• Đã gửi chi tiết các tin tuyển dụng ở trên.',
-          `• Thời gian quét: ${(summary.durationMs / 1000).toFixed(1)}s`,
-        ].join('\n');
-        await reply(summaryMsg);
+          `• Tin mới đã gửi: <b>${summary.newJobs}</b> | Cập nhật đã gửi: <b>${summary.updatedJobs}</b>`,
+        ];
+
+        if (deliveredCount > 0 && failedDeliveryCount === 0) {
+          summaryLines.push('• Đã gửi chi tiết các tin tuyển dụng kèm link ở trên.');
+        } else if (deliveredCount > 0 && failedDeliveryCount > 0) {
+          summaryLines.push(
+            `• ⚠️ Đã gửi <b>${deliveredCount}</b> tin, nhưng <b>${failedDeliveryCount}</b> tin gửi Telegram thất bại${summary.telegramError ? ` (${escapeHtml(summary.telegramError)})` : ''}. Tin lỗi đã lưu vào /today và sẽ thử gửi lại ở lần quét sau.`
+          );
+        } else if (failedDeliveryCount > 0) {
+          summaryLines.push(
+            `• ❌ Không gửi được <b>${failedDeliveryCount}</b> tin qua Telegram${summary.telegramError ? ` (${escapeHtml(summary.telegramError)})` : ''}. Tin đã lưu vào /today và chưa đánh dấu đã gửi.`
+          );
+        } else {
+          summaryLines.push('• Chưa phát hiện tin tuyển dụng IT mới hoặc thay đổi nào.');
+        }
+
+        if (filteredOutCount > 0) {
+          summaryLines.push(`• Link bị lọc (không phải bài gốc trực tiếp): <b>${filteredOutCount}</b>`);
+        }
+
+        summaryLines.push(`• Thời gian quét: ${(summary.durationMs / 1000).toFixed(1)}s`);
+        await reply(summaryLines.join('\n'));
         return { handled: true, command };
       }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recordTodayJobs } from '../src/engine/runner';
+import { getTodayJobs, recordTodayJobs, runCrawlCycle } from '../src/engine/runner';
 import {
   deriveTelegramWebhookSecret,
   FIXED_WEBHOOK_URL,
@@ -8,8 +8,8 @@ import {
   TELEGRAM_BOT_COMMANDS,
 } from '../src/notify/telegram';
 import { handleTelegramUpdate, runRemoteSetup } from '../src/notify/webhook';
-import { MemoryStore } from '../src/storage/stateStore';
-import { AnalyzedJob, RunSummary } from '../src/types';
+import { MemoryStore, UpstashRedisStore } from '../src/storage/stateStore';
+import { AnalyzedJob, RunSummary, SourceConfig, StoredJobRecord } from '../src/types';
 
 function createMockFetch(handler: (url: string, body: Record<string, unknown>) => { status?: number; json: unknown }) {
   const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -125,6 +125,9 @@ test('Webhook commands: /scan (kể cả 0 tin + chống spam), /today, /status,
     sourcesFailed: 1,
     newJobs: 0,
     updatedJobs: 0,
+    deliveredJobs: 0,
+    filteredOutJobs: 0,
+    failedDeliveryJobs: 0,
     telegramSent: false,
     telegramChunks: 0,
     sourceResults: [],
@@ -145,7 +148,7 @@ test('Webhook commands: /scan (kể cả 0 tin + chống spam), /today, /status,
   );
   assert.equal(sentTexts.length, 2);
   assert.ok(sentTexts[0].includes('Đang quét'));
-  assert.ok(sentTexts[1].includes('Tin mới: <b>0</b>'));
+  assert.ok(sentTexts[1].includes('Tin mới đã gửi: <b>0</b>'));
 
   // 2. /scan lần 2 trong cooldown -> chặn spam
   const spamRes = await handleTelegramUpdate(
@@ -293,4 +296,216 @@ test('Remote setup: chỉ production, chạy 1 lần, kiểm tra đầy đủ v�
   assert.equal(failRes.statusCode, 502);
   assert.equal(failRes.body.step, 'setWebhook');
   assert.equal(JSON.stringify(failRes.body).includes('super-secret-bot-token'), false);
+});
+
+function createUpstashRestMock() {
+  const kv = new Map<string, string>();
+  const redisFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const args = JSON.parse(String(init?.body ?? '[]')) as Array<string | number>;
+    const cmd = String(args[0] ?? '').toUpperCase();
+    let result: unknown = null;
+
+    if (cmd === 'SET') {
+      const key = String(args[1]);
+      const val = String(args[2]);
+      const hasNx = args.some((a) => String(a).toUpperCase() === 'NX');
+      if (hasNx && kv.has(key)) {
+        result = null;
+      } else {
+        kv.set(key, val);
+        result = 'OK';
+      }
+    } else if (cmd === 'GET') {
+      const key = String(args[1]);
+      result = kv.has(key) ? kv.get(key)! : null;
+    } else if (cmd === 'DEL') {
+      const key = String(args[1]);
+      result = kv.delete(key) ? 1 : 0;
+    } else if (cmd === 'SCAN') {
+      const matchIdx = args.findIndex((a) => String(a).toUpperCase() === 'MATCH');
+      const pattern = matchIdx >= 0 ? String(args[matchIdx + 1]) : '*';
+      const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+      const matched = Array.from(kv.keys()).filter((k) => k.startsWith(prefix));
+      result = ['0', matched];
+    } else if (cmd === 'MGET') {
+      const keys = args.slice(1).map(String);
+      result = keys.map((k) => (kv.has(k) ? kv.get(k)! : null));
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ result }),
+      text: async () => JSON.stringify({ result }),
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  return { kv, redisFetch };
+}
+
+test('Regression: /scan 4 tin qua Upstash Redis REST thật -> Telegram mock -> /today request độc lập & xử lý gửi thất bại', async () => {
+  const { kv, redisFetch } = createUpstashRestMock();
+  const fixedNow = () => new Date('2026-05-10T02:00:00.000Z'); // 09:00 giờ VN ngày 10/05/2026
+
+  const fakeSource: SourceConfig = {
+    id: 'bvdk-namdinh',
+    name: 'Bệnh viện Đa khoa tỉnh Nam Định',
+    url: 'https://benhviendakhoanamdinh.vn/',
+    category: 'hospital',
+    priority: 1,
+    reliability: 'high',
+    localScope: true,
+    isRecruitmentSource: true,
+    parser: 'html_list',
+    fetchDetails: false,
+  };
+
+  const fakeHtml = `
+    <ul>
+      <li><a href="/tuyen-dung-ky-su-cntt-1">Tuyển dụng Kỹ sư Công nghệ thông tin HIS #1</a></li>
+      <li><a href="/tuyen-dung-it-helpdesk-2">Tuyển dụng Nhân viên IT Helpdesk Bệnh viện #2</a></li>
+      <li><a href="/tuyen-dung-quan-tri-mang-3">Tuyển dụng Chuyên viên Quản trị mạng LAN #3</a></li>
+      <li><a href="/tuyen-dung-lap-trinh-vien-4">Tuyển dụng Lập trình viên phần mềm y tế #4</a></li>
+    </ul>
+  `;
+
+  // Mock global fetch cho nguồn HTML trong runCrawlCycle
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://benhviendakhoanamdinh.vn/')) {
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        text: async () => fakeHtml,
+      } as unknown as Response;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      TELEGRAM_BOT_TOKEN: 'mock-token',
+      TELEGRAM_CHAT_ID: '123456',
+      SCAN_COOLDOWN_SECONDS: '60',
+    };
+
+    // --- Kịch bản 1: Gửi Telegram THẤT BẠI (HTTP 500) ---
+    // Yêu cầu: không đánh dấu seen (td:job:*), báo lỗi rõ, nhưng VẪN lưu /today (VN)
+    const failSentTexts: string[] = [];
+    const failTgFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+      const text = body.text ?? '';
+      // Chỉ cho tin trạng thái (/scan đang quét & tổng kết) đi qua, còn tin danh sách bài (📢) thì lỗi 500
+      if (text.includes('📢 TUYỂN DỤNG IT')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ ok: false, error_code: 500 }),
+          text: async () => '{"ok":false,"error_code":500}',
+        } as unknown as Response;
+      }
+      failSentTexts.push(text);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: failSentTexts.length } }),
+        text: async () => '{"ok":true}',
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const storeReq1 = new UpstashRedisStore('https://mock-upstash.local', 'tok', { fetchImpl: redisFetch });
+    await handleTelegramUpdate(
+      { update_id: 1001, message: { text: '/scan', chat: { id: 123456, type: 'private' }, from: { id: 123456 } } },
+      {
+        env,
+        store: storeReq1,
+        fetchImpl: failTgFetch,
+        now: fixedNow,
+        runCrawl: (opts) => runCrawlCycle({ ...opts, sources: [fakeSource] }),
+      }
+    );
+
+    // Không có td:job:* nào bị đánh dấu seen khi gửi lỗi
+    const seenKeysAfterFail = Array.from(kv.keys()).filter((k) => k.startsWith('td:job:'));
+    assert.equal(seenKeysAfterFail.length, 0);
+    // Tin tổng kết báo rõ gửi lỗi 4 tin, KHÔNG nói "Đã gửi chi tiết"
+    const failSummaryMsg = failSentTexts[failSentTexts.length - 1];
+    assert.ok(failSummaryMsg.includes('Tin mới đã gửi: <b>0</b>'));
+    assert.ok(failSummaryMsg.includes('Không gửi được <b>4</b> tin'));
+    assert.equal(failSummaryMsg.includes('Đã gửi chi tiết'), false);
+
+    // /today ở request độc lập VẪN đọc đủ 4 tin đã lưu bền vững
+    const storeReq2 = new UpstashRedisStore('https://mock-upstash.local', 'tok', { fetchImpl: redisFetch });
+    const todayAfterFail = await getTodayJobs(storeReq2, fixedNow());
+    assert.equal(todayAfterFail.jobs.length, 4);
+
+    // --- Kịch bản 2: Gửi Telegram THÀNH CÔNG ở lần /scan tiếp theo (bỏ cooldown) ---
+    kv.delete('td:lock:tg-scan-cooldown');
+    const okSentTexts: string[] = [];
+    const okTgFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+      if (body.text) okSentTexts.push(body.text);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: okSentTexts.length } }),
+        text: async () => '{"ok":true}',
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const storeReq3 = new UpstashRedisStore('https://mock-upstash.local', 'tok', { fetchImpl: redisFetch });
+    await handleTelegramUpdate(
+      { update_id: 1002, message: { text: '/scan', chat: { id: 123456, type: 'private' }, from: { id: 123456 } } },
+      {
+        env,
+        store: storeReq3,
+        fetchImpl: okTgFetch,
+        now: fixedNow,
+        runCrawl: (opts) => runCrawlCycle({ ...opts, sources: [fakeSource] }),
+      }
+    );
+
+    // Đã gửi: [0] Đang quét, [1] Chi tiết 4 tin kèm link, [2] Tổng kết
+    assert.equal(okSentTexts.length, 3);
+    assert.ok(okSentTexts[1].includes('https://benhviendakhoanamdinh.vn/tuyen-dung-ky-su-cntt-1'));
+    assert.ok(okSentTexts[1].includes('https://benhviendakhoanamdinh.vn/tuyen-dung-lap-trinh-vien-4'));
+    assert.ok(okSentTexts[2].includes('Tin mới đã gửi: <b>4</b>'));
+    assert.ok(okSentTexts[2].includes('Đã gửi chi tiết'));
+
+    // Đã đánh dấu seen đủ 4 tin trong Redis
+    const seenKeysAfterOk = Array.from(kv.keys()).filter((k) => k.startsWith('td:job:'));
+    assert.equal(seenKeysAfterOk.length, 4);
+
+    // --- Kịch bản 3: /today request độc lập khi today_jobs bị trống nhưng td:job:* đã ghi nhầm hôm nay ---
+    kv.delete('td:meta:today_jobs:2026-05-10');
+    const todaySentTexts: string[] = [];
+    const todayTgFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+      if (body.text) todaySentTexts.push(body.text);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: 99 } }),
+        text: async () => '{"ok":true}',
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const storeReq4 = new UpstashRedisStore('https://mock-upstash.local', 'tok', { fetchImpl: redisFetch });
+    await handleTelegramUpdate(
+      { update_id: 1003, message: { text: '/today', chat: { id: 123456, type: 'private' }, from: { id: 123456 } } },
+      { env, store: storeReq4, fetchImpl: todayTgFetch, now: fixedNow }
+    );
+
+    assert.equal(todaySentTexts.length, 1);
+    assert.ok(todaySentTexts[0].includes('10/05/2026'));
+    assert.ok(todaySentTexts[0].includes('4 tin'));
+    assert.ok(todaySentTexts[0].includes('https://benhviendakhoanamdinh.vn/tuyen-dung-ky-su-cntt-1'));
+    // Đã lưu lại today_jobs:2026-05-10 sau khi phục hồi
+    assert.ok(kv.has('td:meta:today_jobs:2026-05-10'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
