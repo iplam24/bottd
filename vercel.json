@@ -5,6 +5,12 @@
     "api/cron.ts": {
       "maxDuration": 60
     },
+    "api/webhook.ts": {
+      "maxDuration": 60
+    },
+    "api/setup.ts": {
+      "maxDuration": 30
+    },
     "api/health.ts": {
       "maxDuration": 10
     }

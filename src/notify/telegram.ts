@@ -1,5 +1,111 @@
+import crypto from 'crypto';
 import { JobChangeEvent, SourceCategory, SourceReliability } from '../types';
 import { isValidApplyUrl, isValidDirectArticleUrl } from '../utils/text';
+
+export const FIXED_WEBHOOK_URL = 'https://bottd-olive.vercel.app/api/webhook';
+
+export interface TelegramBotCommand {
+  command: string;
+  description: string;
+}
+
+export const TELEGRAM_BOT_COMMANDS: TelegramBotCommand[] = [
+  { command: 'start', description: 'Giới thiệu bot và hướng dẫn lệnh' },
+  { command: 'scan', description: 'Quét ngay tất cả nguồn tuyển dụng IT' },
+  { command: 'today', description: 'Xem danh sách việc IT hôm nay' },
+  { command: 'status', description: 'Xem trạng thái lần quét gần nhất' },
+  { command: 'sources', description: 'Xem danh sách nguồn đang theo dõi' },
+  { command: 'test', description: 'Kiểm tra kết nối Redis và bot Telegram' },
+];
+
+export function deriveTelegramWebhookSecret(cronSecret: string): string {
+  return crypto
+    .createHmac('sha256', cronSecret)
+    .update('telegram-webhook-secret-v1')
+    .digest('hex');
+}
+
+export function safeCompareSecret(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export interface TelegramApiResponse<T = unknown> {
+  ok: boolean;
+  result?: T;
+  httpStatus?: number;
+  errorCode?: string;
+}
+
+export async function callTelegramApi<T = unknown>(
+  botToken: string,
+  method: string,
+  payload?: Record<string, unknown>,
+  timeoutMs = 8000,
+  fetchImpl: typeof fetch = fetch
+): Promise<TelegramApiResponse<T>> {
+  const endpoint = `https://api.telegram.org/bot${botToken}/${method}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+      signal: controller.signal,
+    });
+    const httpStatus = res.status;
+    let parsed: { ok?: boolean; result?: T; error_code?: number } | null = null;
+    try {
+      parsed = (await res.json()) as { ok?: boolean; result?: T; error_code?: number };
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok || !parsed?.ok) {
+      return {
+        ok: false,
+        httpStatus,
+        errorCode: parsed?.error_code ? `TG_${parsed.error_code}` : `HTTP_${httpStatus}`,
+      };
+    }
+    return { ok: true, result: parsed.result, httpStatus };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function sendTelegramText(
+  botToken: string,
+  chatId: string,
+  text: string,
+  timeoutMs = 8000,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: boolean; messageId?: number; errorCode?: string }> {
+  const res = await callTelegramApi<{ message_id?: number }>(
+    botToken,
+    'sendMessage',
+    {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    },
+    timeoutMs,
+    fetchImpl
+  );
+  if (!res.ok) {
+    return { ok: false, errorCode: res.errorCode };
+  }
+  return { ok: true, messageId: res.result?.message_id };
+}
 
 export function escapeHtml(input: string): string {
   return input

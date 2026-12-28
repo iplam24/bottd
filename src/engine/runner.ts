@@ -11,11 +11,13 @@ import { createStateStore, StateStore } from '../storage/stateStore';
 import {
   AnalyzedJob,
   JobChangeEvent,
+  LastRunStatus,
   RawJobCandidate,
   RunSummary,
   SourceConfig,
   SourceRunResult,
   StoredJobRecord,
+  TodayJobEntry,
 } from '../types';
 import { fetchWithTimeout } from '../utils/http';
 import { canonicalizeUrl, isValidDirectArticleUrl, parseDateSafe } from '../utils/text';
@@ -23,6 +25,7 @@ import { buildContentHash, buildJobId, detectJobChange } from './diff';
 
 export interface RunOptions {
   dryRun?: boolean;
+  trigger?: 'cron' | 'scan' | 'manual';
   batchIndex?: number;
   sourcesPerBatch?: number;
   maxDetailPerSource?: number;
@@ -33,6 +36,101 @@ export interface RunOptions {
   lockTtlSeconds?: number;
   sources?: SourceConfig[];
   store?: StateStore;
+}
+
+export function getVietnamDateKey(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
+}
+
+export function formatVietnamDateTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(dt);
+}
+
+export async function recordTodayJobs(
+  store: StateStore,
+  events: JobChangeEvent[],
+  nowDate: Date = new Date()
+): Promise<void> {
+  const validEvents = events.filter((e) => isValidDirectArticleUrl(e.job.url));
+  if (validEvents.length === 0) return;
+
+  const dateKey = getVietnamDateKey(nowDate);
+  const metaKey = `today_jobs:${dateKey}`;
+  let existing: TodayJobEntry[] = [];
+  const raw = await store.getMeta(metaKey);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        existing = parsed as TodayJobEntry[];
+      }
+    } catch {
+      existing = [];
+    }
+  }
+
+  const byId = new Map<string, TodayJobEntry>();
+  for (const item of existing) {
+    if (item && item.id) {
+      byId.set(item.id, item);
+    }
+  }
+
+  const seenAt = nowDate.toISOString();
+  for (const ev of validEvents) {
+    byId.set(ev.job.id, {
+      id: ev.job.id,
+      type: ev.type,
+      title: ev.job.title,
+      url: ev.job.url,
+      sourceName: ev.job.sourceName,
+      location: ev.job.location,
+      deadline: ev.job.deadline,
+      salary: ev.job.salary,
+      seenAt,
+    });
+  }
+
+  await store.setMeta(metaKey, JSON.stringify(Array.from(byId.values())));
+}
+
+export async function getTodayJobs(
+  store: StateStore,
+  nowDate: Date = new Date()
+): Promise<{ dateKey: string; jobs: TodayJobEntry[] }> {
+  const dateKey = getVietnamDateKey(nowDate);
+  const raw = await store.getMeta(`today_jobs:${dateKey}`);
+  if (!raw) return { dateKey, jobs: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { dateKey, jobs: [] };
+    return {
+      dateKey,
+      jobs: (parsed as TodayJobEntry[]).filter((j) => j && typeof j.url === 'string' && isValidDirectArticleUrl(j.url)),
+    };
+  } catch {
+    return { dateKey, jobs: [] };
+  }
 }
 
 function isTooOld(publishedAt: string | undefined, maxAgeDays: number, nowMs: number): boolean {
@@ -375,11 +473,36 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
 
     const succeeded = sourceResults.filter((r) => r.ok).length;
     const failed = sourceResults.length - succeeded;
+    const finishedAtDate = new Date();
+    const finishedAt = finishedAtDate.toISOString();
+    const durationMs = Date.now() - startMs;
+    const newJobsCount = events.filter((e) => e.type === 'new').length;
+    const updatedJobsCount = events.filter((e) => e.type === 'updated').length;
+
+    if (!dryRun) {
+      if (!suppressTelegramForBootstrap && events.length > 0) {
+        await recordTodayJobs(store, events, finishedAtDate);
+      }
+      const lastStatus: LastRunStatus = {
+        trigger: options.trigger ?? 'cron',
+        startedAt: startedAtDate.toISOString(),
+        finishedAt,
+        durationMs,
+        storageBackend: store.backend,
+        sourcesAttempted: sourceResults.length,
+        sourcesSucceeded: succeeded,
+        sourcesFailed: failed,
+        newJobs: newJobsCount,
+        updatedJobs: updatedJobsCount,
+        telegramSent: tg.sent,
+      };
+      await store.setMeta('last_run_status', JSON.stringify(lastStatus));
+    }
 
     return {
       startedAt: startedAtDate.toISOString(),
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startMs,
+      finishedAt,
+      durationMs,
       dryRun,
       bootstrapped: !isBootstrapped && bootstrapSilent,
       lockAcquired: true,
@@ -389,8 +512,8 @@ export async function runCrawlCycle(options: RunOptions = {}): Promise<RunSummar
       sourcesAttempted: sourceResults.length,
       sourcesSucceeded: succeeded,
       sourcesFailed: failed,
-      newJobs: events.filter((e) => e.type === 'new').length,
-      updatedJobs: events.filter((e) => e.type === 'updated').length,
+      newJobs: newJobsCount,
+      updatedJobs: updatedJobsCount,
       telegramSent: tg.sent,
       telegramChunks: tg.chunks,
       sourceResults,

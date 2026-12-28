@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import './webhook.test';
 import { buildContentHash, buildJobId, detectJobChange } from '../src/engine/diff';
 import { evaluateItJob } from '../src/filter/itFilter';
 import { formatTelegramMessages } from '../src/notify/telegram';

@@ -8,6 +8,9 @@ Bot Telegram tự động quét, lọc và thông báo tin tuyển dụng **IT /
 - **Vận hành Vercel ONLY (Vercel Hobby daily)**:
   - `vercel.json` cấu hình sẵn cron **Vercel Hobby daily** (`0 1 * * *` ~ 08:00 giờ Việt Nam) gọi `/api/cron` với `maxDuration: 60`.
   - `/api/cron` mặc định quét **toàn bộ nguồn hoạt động** (`SOURCES_PER_BATCH=0`, chạy song song từng nhóm 4 nguồn) trong 1 lần chạy daily, không bị bỏ sót do chia batch.
+  - Endpoint Telegram Webhook `/api/webhook` (`maxDuration: 60`) xác thực `X-Telegram-Bot-Api-Secret-Token` dẫn xuất HMAC từ `CRON_SECRET`, chỉ cho phép chat riêng đúng `TELEGRAM_CHAT_ID`, chống trùng `update_id` bằng Redis.
+  - Hỗ trợ đầy đủ menu 6 lệnh tiếng Việt: `/start`, `/scan` (có chống spam, báo đang quét, quét thật và tổng kết kể cả 0 tin), `/today` (danh sách việc hôm nay theo `Asia/Ho_Chi_Minh` từ cả cron và scan), `/status` (lần quét gần nhất), `/sources` (danh sách nguồn), `/test` (kiểm tra Redis và Telegram).
+  - Endpoint kích hoạt một lần `/api/setup` (`maxDuration: 30`, chỉ chạy trên `VERCEL_ENV=production`, URL cố định, không tham số, khóa atomic Redis, sẽ gỡ bỏ sau khi hoàn tất kích hoạt).
   - Endpoint kiểm tra tình trạng `/api/health`.
   - `.github/workflows/cron.yml` **không tự chạy theo lịch** (đã bỏ `schedule`), chỉ giữ `workflow_dispatch` để bấm chạy thủ công khi cần.
 - **Lưu trạng thái bền vững & Chống chạy chồng**:

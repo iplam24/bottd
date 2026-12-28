@@ -128,3 +128,29 @@ export interface RunSummary {
   sourceResults: SourceRunResult[];
   events: JobChangeEvent[];
 }
+
+export interface TodayJobEntry {
+  id: string;
+  type: 'new' | 'updated';
+  title: string;
+  url: string;
+  sourceName: string;
+  location: string;
+  deadline?: string;
+  salary?: string;
+  seenAt: string;
+}
+
+export interface LastRunStatus {
+  trigger: 'cron' | 'scan' | 'manual';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  storageBackend: 'upstash-redis' | 'postgres' | 'memory';
+  sourcesAttempted: number;
+  sourcesSucceeded: number;
+  sourcesFailed: number;
+  newJobs: number;
+  updatedJobs: number;
+  telegramSent: boolean;
+}
