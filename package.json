@@ -1,0 +1,25 @@
+{
+  "name": "tuyendung-it-namdinh-ninhbinh-bot",
+  "version": "1.0.0",
+  "description": "Bot Telegram săn tin tuyển dụng IT toàn địa bàn Nam Định cũ và Ninh Bình mới (ưu tiên bệnh viện, viên chức, KCN) chạy trên Vercel Serverless.",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test dist/tests/core.test.js",
+    "smoke": "tsc -p tsconfig.json && node dist/scripts/smoke.js",
+    "run:once": "tsc -p tsconfig.json && node dist/scripts/run-once.js"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "pdf-parse": "^1.1.1",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.2"
+  }
+}

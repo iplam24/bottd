@@ -1,0 +1,43 @@
+name: Chạy Thủ Công Tuyển Dụng IT (Vercel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Chạy dry-run (không gửi Telegram)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+jobs:
+  trigger-vercel-cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Gọi endpoint /api/cron trên Vercel
+        env:
+          CRON_ENDPOINT_URL: ${{ secrets.CRON_ENDPOINT_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run || 'true' }}
+        run: |
+          if [ -z "$CRON_ENDPOINT_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Thiếu secret CRON_ENDPOINT_URL hoặc CRON_SECRET trong GitHub Actions."
+            exit 1
+          fi
+          TARGET_URL="$CRON_ENDPOINT_URL"
+          if [ "$DRY_RUN_INPUT" = "true" ]; then
+            TARGET_URL="${TARGET_URL}?dryRun=1"
+          fi
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Accept: application/json" \
+            "$TARGET_URL")
+          echo "HTTP Status: $HTTP_CODE"
+          cat response.json
+          if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 409 ]; then
+            exit 1
+          fi
